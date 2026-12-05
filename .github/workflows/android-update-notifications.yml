@@ -1,0 +1,62 @@
+name: Notify Android users of a new APK
+on:
+  release:
+    types: [published]
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  notify:
+    if: ${{ !github.event.release.prerelease && startsWith(github.event.release.tag_name, 'v') && vars.AMALAB_ANDROID_PUSH_ENABLED == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify the published Android package
+        id: apk
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          release=$(jq -r '.release.tag_name' "$GITHUB_EVENT_PATH")
+          version=${release#v}
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 0
+          file="Amalab-$version.apk"
+          url=$(jq -r --arg file "$file" '.release.assets[] | select(.name == $file) | .browser_download_url' "$GITHUB_EVENT_PATH")
+          [[ -n "$url" ]] || exit 0
+          [[ "$url" == "https://github.com/$GITHUB_REPOSITORY/releases/download/$release/$file" ]]
+          gh release download "$release" -R "$GITHUB_REPOSITORY" -p "$file" -D "$RUNNER_TEMP"
+          tools_dir=$(find "${ANDROID_HOME:?}/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
+          apk="$RUNNER_TEMP/$file"
+          certificate=$("$tools_dir/apksigner" verify --print-certs "$apk" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p')
+          [[ "$certificate" == 6e60766ed0338f3f901d52a5090a224428e61f60d19e31694316e987cc4d7280 ]]
+          package=$("$tools_dir/aapt2" dump badging "$apk" | sed -n '1p')
+          [[ "$package" == "package: name='app.amalab.paint' "* ]]
+          [[ "$package" == *"versionName='$version'"* ]]
+          version_code=$(sed -n "s/.*versionCode='\([0-9][0-9]*\)'.*/\1/p" <<< "$package")
+          [[ "$version_code" =~ ^[0-9]+$ ]] && (( version_code > 104 ))
+          printf 'url=%s\nversion=%s\nversion_code=%s\n' "$url" "$version" "$version_code" >> "$GITHUB_OUTPUT"
+      - name: Authenticate to Google Cloud
+        if: steps.apk.outputs.url != ''
+        id: auth
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ vars.AMALAB_FCM_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.AMALAB_FCM_SERVICE_ACCOUNT }}
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/firebase.messaging
+          create_credentials_file: false
+      - name: Send the in-app update notification
+        if: steps.apk.outputs.url != ''
+        env:
+          FCM_ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+          FCM_PROJECT: ${{ vars.AMALAB_FCM_PROJECT_ID }}
+          APK_URL: ${{ steps.apk.outputs.url }}
+          APK_VERSION: ${{ steps.apk.outputs.version }}
+          APK_VERSION_CODE: ${{ steps.apk.outputs.version_code }}
+        run: |
+          set -euo pipefail
+          [[ "$FCM_PROJECT" =~ ^[a-z][a-z0-9-]+$ ]]
+          jq -n --arg url "$APK_URL" --arg version "$APK_VERSION" --arg code "$APK_VERSION_CODE" '
+            {message:{topic:"amalab-android-updates",notification:{title:"Amalab update available",body:("Version " + $version + " is ready to download.")},data:{apk_url:$url,version:$version,version_code:$code},android:{notification:{channel_id:"amalab_updates",tag:"amalab-update"}}}}
+          ' | curl --fail-with-body --silent --show-error --max-time 30 -X POST \
+            -H "Authorization: Bearer $FCM_ACCESS_TOKEN" -H 'Content-Type: application/json' \
+            --data-binary @- "https://fcm.googleapis.com/v1/projects/$FCM_PROJECT/messages:send"
